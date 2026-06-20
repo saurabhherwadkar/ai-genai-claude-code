@@ -1,0 +1,100 @@
+# Drone CI configuration for Claude-powered CI/CD automation.
+# Triggers on pull requests for code review and security scanning.
+#
+# Required Secrets (Drone UI > Repository > Secrets):
+#   anthropic_api_key - Your Anthropic API key
+
+kind: pipeline
+type: docker
+name: claude-code-review
+
+# Trigger on pull requests and pushes to main
+trigger:
+  event:
+    - pull_request
+    - push
+  branch:
+    - main
+    - develop
+
+steps:
+  # Step 1: Install Python dependencies
+  - name: install-dependencies
+    image: python:3.11-slim
+    commands:
+      - pip install poetry --quiet
+      - poetry install --no-interaction
+
+  # Step 2: Generate the diff for pull request review
+  - name: generate-diff
+    image: python:3.11-slim
+    commands:
+      - git fetch origin main
+      - git diff origin/main...HEAD > pr_diff.txt
+      - echo "Diff generated"
+    when:
+      event:
+        - pull_request
+
+  # Step 3: Run Claude code review on pull requests
+  - name: code-review
+    image: python:3.11-slim
+    environment:
+      ANTHROPIC_API_KEY:
+        from_secret: anthropic_api_key
+    commands:
+      - pip install poetry --quiet
+      - poetry install --no-interaction
+      - poetry run python cicd/scripts/code_review.py
+          --diff-file pr_diff.txt
+          --output-format markdown
+    when:
+      event:
+        - pull_request
+    depends_on:
+      - install-dependencies
+      - generate-diff
+
+  # Step 4: Run Claude security scan on pull requests
+  - name: security-scan
+    image: python:3.11-slim
+    environment:
+      ANTHROPIC_API_KEY:
+        from_secret: anthropic_api_key
+    commands:
+      - pip install poetry --quiet
+      - poetry install --no-interaction
+      - poetry run python cicd/scripts/security_scan.py
+          --diff-file pr_diff.txt
+          --fail-on-high
+          --output-file security_results.json
+    when:
+      event:
+        - pull_request
+    depends_on:
+      - install-dependencies
+      - generate-diff
+
+  # Step 5: Generate documentation on merge to main
+  - name: generate-docs
+    image: python:3.11-slim
+    environment:
+      ANTHROPIC_API_KEY:
+        from_secret: anthropic_api_key
+    commands:
+      - pip install poetry --quiet
+      - poetry install --no-interaction
+      - |
+        CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD -- 'src/**/*.py')
+        if [ -n "$CHANGED_FILES" ]; then
+          poetry run python cicd/scripts/generate_docs.py \
+            --changed-files $CHANGED_FILES \
+            --output-dir docs/generated
+        fi
+    when:
+      event:
+        - push
+      branch:
+        - main
+    depends_on:
+      - install-dependencies

@@ -1,0 +1,19 @@
+# Docker Compose configuration for the Claude Invoker project.
+# Defines the application service with environment variable injection.
+
+services:
+  claude-invoker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: claude-invoker
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - CLAUDE_MODEL=${CLAUDE_MODEL:-claude-sonnet-4-6}
+      - CLAUDE_MAX_TOKENS=${CLAUDE_MAX_TOKENS:-16000}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    env_file:
+      - .env
+    volumes:
+      - ./examples:/app/examples:ro
+    restart: "no"

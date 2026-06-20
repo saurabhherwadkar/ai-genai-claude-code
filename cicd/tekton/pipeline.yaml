@@ -1,0 +1,154 @@
+# Tekton Pipeline for Claude-powered CI/CD automation.
+# Designed for Kubernetes-native CI/CD environments.
+#
+# Prerequisites:
+#   1. Create a Kubernetes secret with the API key:
+#      kubectl create secret generic anthropic-credentials \
+#        --from-literal=ANTHROPIC_API_KEY=your-key-here
+#   2. Install Tekton Pipelines on your cluster
+#   3. Apply this file: kubectl apply -f pipeline.yaml
+
+---
+# Task: Claude Code Review
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: claude-code-review
+  labels:
+    app.kubernetes.io/component: ci
+spec:
+  params:
+    - name: base-branch
+      type: string
+      default: "main"
+      description: "The base branch to diff against"
+  workspaces:
+    - name: source
+      description: "The workspace containing the git repository"
+  steps:
+    # Step 1: Install dependencies
+    - name: install-deps
+      image: python:3.11-slim
+      workingDir: $(workspaces.source.path)
+      script: |
+        pip install poetry --quiet
+        poetry install --no-interaction
+
+    # Step 2: Generate the diff
+    - name: generate-diff
+      image: python:3.11-slim
+      workingDir: $(workspaces.source.path)
+      script: |
+        git fetch origin $(params.base-branch)
+        git diff origin/$(params.base-branch)...HEAD > pr_diff.txt
+
+    # Step 3: Run code review
+    - name: run-review
+      image: python:3.11-slim
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: ANTHROPIC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: anthropic-credentials
+              key: ANTHROPIC_API_KEY
+      script: |
+        pip install poetry --quiet
+        poetry install --no-interaction
+        poetry run python cicd/scripts/code_review.py \
+          --diff-file pr_diff.txt \
+          --output-format markdown
+
+---
+# Task: Claude Security Scan
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: claude-security-scan
+  labels:
+    app.kubernetes.io/component: ci
+spec:
+  params:
+    - name: base-branch
+      type: string
+      default: "main"
+    - name: fail-on-high
+      type: string
+      default: "true"
+      description: "Whether to fail the task on HIGH/CRITICAL findings"
+  workspaces:
+    - name: source
+  steps:
+    - name: install-deps
+      image: python:3.11-slim
+      workingDir: $(workspaces.source.path)
+      script: |
+        pip install poetry --quiet
+        poetry install --no-interaction
+
+    - name: generate-diff
+      image: python:3.11-slim
+      workingDir: $(workspaces.source.path)
+      script: |
+        git fetch origin $(params.base-branch)
+        git diff origin/$(params.base-branch)...HEAD > pr_diff.txt
+
+    - name: run-scan
+      image: python:3.11-slim
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: ANTHROPIC_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: anthropic-credentials
+              key: ANTHROPIC_API_KEY
+      script: |
+        pip install poetry --quiet
+        poetry install --no-interaction
+        FAIL_FLAG=""
+        if [ "$(params.fail-on-high)" = "true" ]; then
+          FAIL_FLAG="--fail-on-high"
+        fi
+        poetry run python cicd/scripts/security_scan.py \
+          --diff-file pr_diff.txt \
+          $FAIL_FLAG \
+          --output-file security_results.json
+
+---
+# Pipeline: Combines code review and security scan
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: claude-pr-pipeline
+  labels:
+    app.kubernetes.io/component: ci
+spec:
+  params:
+    - name: base-branch
+      type: string
+      default: "main"
+  workspaces:
+    - name: shared-workspace
+  tasks:
+    # Run code review and security scan in parallel
+    - name: code-review
+      taskRef:
+        name: claude-code-review
+      params:
+        - name: base-branch
+          value: $(params.base-branch)
+      workspaces:
+        - name: source
+          workspace: shared-workspace
+
+    - name: security-scan
+      taskRef:
+        name: claude-security-scan
+      params:
+        - name: base-branch
+          value: $(params.base-branch)
+        - name: fail-on-high
+          value: "true"
+      workspaces:
+        - name: source
+          workspace: shared-workspace

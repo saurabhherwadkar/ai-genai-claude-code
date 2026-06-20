@@ -1,0 +1,71 @@
+# Travis CI configuration for Claude-powered CI/CD automation.
+# Triggers on pull requests for code review and security scanning.
+#
+# Required Environment Variables (Repository Settings > Environment Variables):
+#   ANTHROPIC_API_KEY - Your Anthropic API key (hidden in build log)
+
+language: python
+python:
+  - "3.11"
+
+# Cache Poetry dependencies between builds
+cache:
+  directories:
+    - $HOME/.cache/pypoetry
+    - .venv
+
+# Install phase: Set up dependencies
+install:
+  - pip install poetry --quiet
+  - poetry install --no-interaction
+
+# Only run on pull requests and main branch
+branches:
+  only:
+    - main
+    - develop
+
+# Define the CI jobs
+jobs:
+  include:
+    # Job 1: Code Review (runs on PRs only)
+    - stage: review
+      name: "Claude Code Review"
+      if: type = pull_request
+      script:
+        # Generate the diff against the target branch
+        - git fetch origin $TRAVIS_BRANCH
+        - git diff origin/$TRAVIS_BRANCH...HEAD > pr_diff.txt
+        # Run Claude code review
+        - poetry run python cicd/scripts/code_review.py
+            --diff-file pr_diff.txt
+            --output-format markdown
+
+    # Job 2: Security Scan (runs on PRs only)
+    - stage: review
+      name: "Claude Security Scan"
+      if: type = pull_request
+      script:
+        - git fetch origin $TRAVIS_BRANCH
+        - git diff origin/$TRAVIS_BRANCH...HEAD > pr_diff.txt
+        - poetry run python cicd/scripts/security_scan.py
+            --diff-file pr_diff.txt
+            --fail-on-high
+            --output-file security_results.json
+
+    # Job 3: Documentation Generation (runs on main merge)
+    - stage: generate
+      name: "Generate Documentation"
+      if: branch = main AND type = push
+      script:
+        - CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD -- 'src/**/*.py')
+        - |
+          if [ -n "$CHANGED_FILES" ]; then
+            poetry run python cicd/scripts/generate_docs.py \
+              --changed-files $CHANGED_FILES \
+              --output-dir docs/generated
+          fi
+
+stages:
+  - review
+  - generate

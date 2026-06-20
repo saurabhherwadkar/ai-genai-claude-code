@@ -1,0 +1,314 @@
+"""
+Anthropic API client module for direct Claude API interactions.
+
+Provides a high-level wrapper around the Anthropic Python SDK,
+supporting single messages, streaming responses, and agentic
+tool-use loops with custom tool registries.
+"""
+
+import logging
+from collections.abc import Generator
+from typing import Any
+
+import anthropic
+
+from claude_invoker.config import Settings
+from claude_invoker.exceptions import APIClientError, ConfigurationError
+from claude_invoker.logger import setup_logger
+from claude_invoker.models import ChatResponse, TokenUsage, ToolCall
+from claude_invoker.tools import ToolRegistry
+
+
+class ClaudeAPIClient:
+    """
+    High-level client for interacting with the Claude API via the Anthropic SDK.
+
+    Supports synchronous messaging, streaming, and agentic loops with tool use.
+
+    Attributes:
+        _settings: Application configuration settings.
+        _client: The underlying Anthropic SDK client instance.
+        _logger: Logger for this client's operations.
+    """
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        """
+        Initialize the API client with the given settings.
+
+        Args:
+            settings: Optional Settings instance. If None, loads from environment.
+
+        Raises:
+            ConfigurationError: If the API key is not configured.
+        """
+        # Load settings from environment if not provided
+        self._settings = settings or Settings()
+        self._logger: logging.Logger = setup_logger(__name__, self._settings)
+
+        # Validate that the API key is present before creating the client
+        if not self._settings.validate_api_key():
+            error_message = "ANTHROPIC_API_KEY is not configured. Set it in .env or environment."
+            self._logger.error(error_message)
+            raise ConfigurationError(error_message)
+
+        # Create the Anthropic SDK client with the configured API key
+        self._client = anthropic.Anthropic(api_key=self._settings.anthropic_api_key)
+        self._logger.info("ClaudeAPIClient initialized with model: %s", self._settings.claude_model)
+
+    def send_message(self, prompt: str, system_prompt: str = "") -> ChatResponse:
+        """
+        Send a single message to Claude and return the complete response.
+
+        Args:
+            prompt: The user's message text to send to Claude.
+            system_prompt: Optional system prompt to set Claude's behavior.
+
+        Returns:
+            ChatResponse: The structured response containing text, model info, and usage.
+
+        Raises:
+            APIClientError: If the API request fails for any reason.
+        """
+        self._logger.info("Sending message to Claude (model=%s)", self._settings.claude_model)
+
+        try:
+            # Build the request parameters
+            params: dict[str, Any] = {
+                "model": self._settings.claude_model,
+                "max_tokens": self._settings.claude_max_tokens,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+
+            # Add system prompt if provided
+            if system_prompt:
+                params["system"] = system_prompt
+
+            # Make the API call
+            response = self._client.messages.create(**params)
+
+            # Parse the response into our structured model
+            chat_response = self._parse_response(response)
+            self._logger.info(
+                "Response received (tokens: in=%d, out=%d)",
+                chat_response.usage.input_tokens,
+                chat_response.usage.output_tokens,
+            )
+            return chat_response
+
+        except anthropic.AuthenticationError as exc:
+            error_message = f"Authentication failed: {exc}"
+            self._logger.error(error_message)
+            raise APIClientError(error_message) from exc
+        except anthropic.RateLimitError as exc:
+            error_message = f"Rate limit exceeded: {exc}"
+            self._logger.error(error_message)
+            raise APIClientError(error_message) from exc
+        except anthropic.APIStatusError as exc:
+            error_message = f"API error (status={exc.status_code}): {exc.message}"
+            self._logger.error(error_message)
+            raise APIClientError(error_message) from exc
+        except anthropic.APIConnectionError as exc:
+            error_message = f"Connection failed: {exc}"
+            self._logger.error(error_message)
+            raise APIClientError(error_message) from exc
+
+    def stream_message(self, prompt: str, system_prompt: str = "") -> Generator[str, None, None]:
+        """
+        Stream a response from Claude, yielding text chunks as they arrive.
+
+        Args:
+            prompt: The user's message text to send to Claude.
+            system_prompt: Optional system prompt to set Claude's behavior.
+
+        Yields:
+            str: Individual text chunks as they are generated by the model.
+
+        Raises:
+            APIClientError: If the streaming request fails.
+        """
+        self._logger.info("Starting streaming response (model=%s)", self._settings.claude_model)
+
+        try:
+            # Build the streaming request parameters
+            params: dict[str, Any] = {
+                "model": self._settings.claude_model,
+                "max_tokens": self._settings.claude_max_tokens,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+
+            # Add system prompt if provided
+            if system_prompt:
+                params["system"] = system_prompt
+
+            # Use the SDK's streaming context manager
+            with self._client.messages.stream(**params) as stream:
+                # Yield each text chunk as it arrives from the stream
+                yield from stream.text_stream
+
+            self._logger.info("Streaming completed successfully")
+
+        except anthropic.APIStatusError as exc:
+            error_message = f"Streaming API error (status={exc.status_code}): {exc.message}"
+            self._logger.error(error_message)
+            raise APIClientError(error_message) from exc
+        except anthropic.APIConnectionError as exc:
+            error_message = f"Streaming connection failed: {exc}"
+            self._logger.error(error_message)
+            raise APIClientError(error_message) from exc
+
+    def run_agentic_loop(
+        self,
+        prompt: str,
+        tool_registry: ToolRegistry,
+        system_prompt: str = "",
+        max_iterations: int = 10,
+    ) -> ChatResponse:
+        """
+        Run an agentic loop where Claude can call tools until it produces a final answer.
+
+        The loop continues until Claude stops requesting tools (stop_reason == 'end_turn')
+        or the maximum iteration count is reached.
+
+        Args:
+            prompt: The initial user message to start the agentic conversation.
+            tool_registry: Registry containing the available tools and their handlers.
+            system_prompt: Optional system prompt to guide Claude's behavior.
+            max_iterations: Maximum number of loop iterations to prevent runaway execution.
+
+        Returns:
+            ChatResponse: The final response after all tool calls are resolved.
+
+        Raises:
+            APIClientError: If any API request within the loop fails.
+        """
+        self._logger.info("Starting agentic loop (max_iterations=%d)", max_iterations)
+
+        # Initialize the message history with the user's prompt
+        messages: list[dict[str, Any]] = [{"role": "user", "content": prompt}]
+
+        # Get the tool definitions from the registry for the API request
+        tool_definitions = tool_registry.get_tool_definitions()
+
+        # Iterate until Claude stops calling tools or we hit the iteration limit
+        for iteration in range(max_iterations):
+            self._logger.debug("Agentic loop iteration %d", iteration + 1)
+
+            try:
+                # Build the API request with tools included
+                params: dict[str, Any] = {
+                    "model": self._settings.claude_model,
+                    "max_tokens": self._settings.claude_max_tokens,
+                    "messages": messages,
+                    "tools": tool_definitions,
+                }
+
+                # Add system prompt if provided
+                if system_prompt:
+                    params["system"] = system_prompt
+
+                # Make the API call
+                response = self._client.messages.create(**params)
+
+            except anthropic.APIStatusError as exc:
+                error_message = f"Agentic loop API error at iteration {iteration + 1}: {exc.message}"
+                self._logger.error(error_message)
+                raise APIClientError(error_message) from exc
+
+            # Check if Claude has finished (no more tool calls)
+            if response.stop_reason == "end_turn":
+                self._logger.info("Agentic loop completed at iteration %d (end_turn)", iteration + 1)
+                return self._parse_response(response)
+
+            # Append Claude's response to the conversation history
+            messages.append({"role": "assistant", "content": response.content})
+
+            # Process any tool use blocks in the response
+            tool_results = self._execute_tool_calls(response.content, tool_registry)
+
+            # Append tool results as a user message to continue the loop
+            if tool_results:
+                messages.append({"role": "user", "content": tool_results})
+
+            # If no tool calls and stop_reason is not tool_use, exit the loop
+            if response.stop_reason != "tool_use":
+                self._logger.info("Agentic loop ended at iteration %d (reason=%s)", iteration + 1, response.stop_reason)
+                return self._parse_response(response)
+
+        # Hit the iteration limit without a final answer
+        self._logger.warning("Agentic loop reached max iterations (%d)", max_iterations)
+        return self._parse_response(response)
+
+    def _execute_tool_calls(self, content_blocks: list, tool_registry: ToolRegistry) -> list[dict[str, Any]]:
+        """
+        Execute all tool use blocks from Claude's response.
+
+        Args:
+            content_blocks: The content blocks from Claude's response.
+            tool_registry: The registry to look up and execute tools.
+
+        Returns:
+            list: A list of tool_result dictionaries to send back to Claude.
+        """
+        tool_results: list[dict[str, Any]] = []
+
+        # Iterate through content blocks looking for tool_use blocks
+        for block in content_blocks:
+            if block.type == "tool_use":
+                tool_call = ToolCall(
+                    tool_use_id=block.id,
+                    name=block.name,
+                    input_data=block.input,
+                )
+                self._logger.info("Executing tool: %s (id=%s)", tool_call.name, tool_call.tool_use_id)
+
+                try:
+                    # Execute the tool and capture the result
+                    result_content = tool_registry.execute(tool_call.name, tool_call.input_data)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": tool_call.tool_use_id,
+                        "content": result_content,
+                    })
+                except Exception as exc:
+                    # Return the error to Claude so it can handle it gracefully
+                    self._logger.warning("Tool '%s' failed: %s", tool_call.name, exc)
+                    tool_results.append({
+                        "type": "tool_result",
+                        "tool_use_id": tool_call.tool_use_id,
+                        "content": f"Error: {exc}",
+                        "is_error": True,
+                    })
+
+        return tool_results
+
+    def _parse_response(self, response: anthropic.types.Message) -> ChatResponse:
+        """
+        Parse an Anthropic API response into a structured ChatResponse model.
+
+        Args:
+            response: The raw Message object from the Anthropic SDK.
+
+        Returns:
+            ChatResponse: The structured response with extracted text and metadata.
+        """
+        # Extract text from all text blocks in the response content
+        text_parts: list[str] = []
+        for block in response.content:
+            if block.type == "text":
+                text_parts.append(block.text)
+
+        # Build the token usage statistics
+        usage = TokenUsage(
+            input_tokens=response.usage.input_tokens,
+            output_tokens=response.usage.output_tokens,
+            cache_read_input_tokens=getattr(response.usage, "cache_read_input_tokens", 0) or 0,
+            cache_creation_input_tokens=getattr(response.usage, "cache_creation_input_tokens", 0) or 0,
+        )
+
+        # Assemble the final structured response
+        return ChatResponse(
+            text="\n".join(text_parts),
+            model=response.model,
+            stop_reason=response.stop_reason or "",
+            usage=usage,
+        )

@@ -1,0 +1,98 @@
+# Bitbucket Pipelines configuration for Claude-powered CI/CD.
+# Runs code review and security scanning on pull requests.
+#
+# Required Repository Variables (Repository Settings > Pipelines > Variables):
+#   ANTHROPIC_API_KEY - Your Anthropic API key (secured)
+
+image: python:3.11-slim
+
+definitions:
+  caches:
+    poetry-cache: ~/.cache/pypoetry
+
+  steps:
+    # Reusable step: Install Python dependencies
+    - step: &install-deps
+        name: Install Dependencies
+        caches:
+          - pip
+          - poetry-cache
+        script:
+          - pip install poetry --quiet
+          - poetry install --no-interaction
+
+pipelines:
+  # Trigger on pull requests
+  pull-requests:
+    "**":
+      - step:
+          name: Claude Code Review
+          caches:
+            - pip
+            - poetry-cache
+          script:
+            # Install dependencies
+            - pip install poetry --quiet
+            - poetry install --no-interaction
+            # Generate the PR diff against the destination branch
+            - git fetch origin $BITBUCKET_PR_DESTINATION_BRANCH
+            - git diff origin/$BITBUCKET_PR_DESTINATION_BRANCH...HEAD > pr_diff.txt
+            # Run Claude code review
+            - poetry run python cicd/scripts/code_review.py
+                --diff-file pr_diff.txt
+                --output-format markdown > review_output.md
+            - cat review_output.md
+          artifacts:
+            - review_output.md
+
+      - step:
+          name: Claude Security Scan
+          caches:
+            - pip
+            - poetry-cache
+          script:
+            - pip install poetry --quiet
+            - poetry install --no-interaction
+            - git fetch origin $BITBUCKET_PR_DESTINATION_BRANCH
+            - git diff origin/$BITBUCKET_PR_DESTINATION_BRANCH...HEAD > pr_diff.txt
+            # Run security scan and fail on critical findings
+            - poetry run python cicd/scripts/security_scan.py
+                --diff-file pr_diff.txt
+                --fail-on-high
+                --output-file security_results.json
+          artifacts:
+            - security_results.json
+
+      - step:
+          name: PR Quality Validation
+          caches:
+            - pip
+            - poetry-cache
+          script:
+            - pip install poetry --quiet
+            - poetry install --no-interaction
+            - poetry run python cicd/scripts/validate_pr.py
+                --title "$BITBUCKET_PR_TITLE"
+                --description "$BITBUCKET_PR_DESCRIPTION"
+                --min-score 60
+
+  # Trigger documentation generation on merge to main
+  branches:
+    main:
+      - step:
+          name: Generate Documentation
+          caches:
+            - pip
+            - poetry-cache
+          script:
+            - pip install poetry --quiet
+            - poetry install --no-interaction
+            - CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD -- 'src/**/*.py')
+            - |
+              if [ -n "$CHANGED_FILES" ]; then
+                poetry run python cicd/scripts/generate_docs.py \
+                  --changed-files $CHANGED_FILES \
+                  --output-dir docs/generated
+              fi
+          artifacts:
+            - docs/generated/**

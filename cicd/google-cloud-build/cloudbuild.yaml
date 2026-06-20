@@ -1,0 +1,114 @@
+# Google Cloud Build configuration for Claude-powered CI/CD automation.
+# Triggered by Cloud Build triggers on pull requests or pushes.
+#
+# Required Secret Manager Secrets:
+#   anthropic-api-key - Your Anthropic API key stored in Secret Manager
+#
+# Setup:
+#   1. Store API key: gcloud secrets create anthropic-api-key --data-file=key.txt
+#   2. Grant access: gcloud secrets add-iam-policy-binding anthropic-api-key \
+#        --member="serviceAccount:PROJECT_NUMBER@cloudbuild.gserviceaccount.com" \
+#        --role="roles/secretmanager.secretAccessor"
+
+steps:
+  # Step 1: Install Python dependencies
+  - name: "python:3.11-slim"
+    id: "install-dependencies"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        pip install poetry --quiet
+        poetry install --no-interaction
+    waitFor: ["-"]
+
+  # Step 2: Generate the pull request diff
+  - name: "gcr.io/cloud-builders/git"
+    id: "generate-diff"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        git fetch origin main
+        git diff origin/main...HEAD > /workspace/pr_diff.txt
+        echo "Diff generated with $(wc -l < /workspace/pr_diff.txt) lines"
+    waitFor: ["-"]
+
+  # Step 3: Run Claude code review
+  - name: "python:3.11-slim"
+    id: "code-review"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        pip install poetry --quiet
+        poetry install --no-interaction
+        poetry run python cicd/scripts/code_review.py \
+          --diff-file /workspace/pr_diff.txt \
+          --output-format markdown > /workspace/review_output.md
+        cat /workspace/review_output.md
+    secretEnv: ["ANTHROPIC_API_KEY"]
+    waitFor: ["install-dependencies", "generate-diff"]
+
+  # Step 4: Run Claude security scan
+  - name: "python:3.11-slim"
+    id: "security-scan"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        pip install poetry --quiet
+        poetry install --no-interaction
+        poetry run python cicd/scripts/security_scan.py \
+          --diff-file /workspace/pr_diff.txt \
+          --fail-on-high \
+          --output-file /workspace/security_results.json
+    secretEnv: ["ANTHROPIC_API_KEY"]
+    waitFor: ["install-dependencies", "generate-diff"]
+
+  # Step 5: Generate tests for changed files
+  - name: "python:3.11-slim"
+    id: "generate-tests"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        pip install poetry --quiet
+        poetry install --no-interaction
+        CHANGED_FILES=$(git diff --name-only origin/main...HEAD -- 'src/**/*.py')
+        if [ -n "$CHANGED_FILES" ]; then
+          poetry run python cicd/scripts/generate_tests.py \
+            --changed-files $CHANGED_FILES \
+            --output-dir /workspace/tests/generated
+        else
+          echo "No Python source files changed"
+        fi
+    secretEnv: ["ANTHROPIC_API_KEY"]
+    waitFor: ["install-dependencies", "generate-diff"]
+
+# Store results in Cloud Storage
+artifacts:
+  objects:
+    location: "gs://${_ARTIFACTS_BUCKET}/claude-cicd/${BUILD_ID}"
+    paths:
+      - "/workspace/review_output.md"
+      - "/workspace/security_results.json"
+      - "/workspace/tests/generated/**"
+
+# Secret Manager integration for the API key
+availableSecrets:
+  secretManager:
+    - versionName: "projects/${PROJECT_ID}/secrets/anthropic-api-key/versions/latest"
+      env: "ANTHROPIC_API_KEY"
+
+# Build options
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: "E2_MEDIUM"
+
+# Substitution variables (override per trigger)
+substitutions:
+  _ARTIFACTS_BUCKET: "my-project-artifacts"
+
+# Timeout for the entire build
+timeout: "900s"

@@ -1,0 +1,149 @@
+# CircleCI configuration for Claude-powered CI/CD automation.
+# Runs code review, security scanning, and test generation on pull requests.
+#
+# Required Environment Variables (Project Settings > Environment Variables):
+#   ANTHROPIC_API_KEY - Your Anthropic API key
+
+version: 2.1
+
+# Reusable executor definition
+executors:
+  python-executor:
+    docker:
+      - image: cimg/python:3.11
+    working_directory: ~/project
+
+# Reusable command definitions
+commands:
+  install-dependencies:
+    description: "Install Poetry and project dependencies"
+    steps:
+      - restore_cache:
+          keys:
+            - poetry-deps-v1-{{ checksum "pyproject.toml" }}
+            - poetry-deps-v1-
+      - run:
+          name: Install Poetry and dependencies
+          command: |
+            pip install poetry --quiet
+            poetry install --no-interaction
+      - save_cache:
+          key: poetry-deps-v1-{{ checksum "pyproject.toml" }}
+          paths:
+            - ~/.cache/pypoetry
+            - .venv
+
+  generate-diff:
+    description: "Generate git diff against the base branch"
+    steps:
+      - run:
+          name: Generate PR diff
+          command: |
+            git fetch origin main
+            git diff origin/main...HEAD > pr_diff.txt
+
+jobs:
+  # Job: Claude-powered code review
+  code-review:
+    executor: python-executor
+    steps:
+      - checkout
+      - install-dependencies
+      - generate-diff
+      - run:
+          name: Run Claude code review
+          command: |
+            poetry run python cicd/scripts/code_review.py \
+              --diff-file pr_diff.txt \
+              --output-format markdown > review_output.md
+            cat review_output.md
+      - store_artifacts:
+          path: review_output.md
+          destination: code-review
+
+  # Job: Security vulnerability scanning
+  security-scan:
+    executor: python-executor
+    steps:
+      - checkout
+      - install-dependencies
+      - generate-diff
+      - run:
+          name: Run Claude security scan
+          command: |
+            poetry run python cicd/scripts/security_scan.py \
+              --diff-file pr_diff.txt \
+              --fail-on-high \
+              --output-file security_results.json
+      - store_artifacts:
+          path: security_results.json
+          destination: security-scan
+
+  # Job: Generate tests for changed source files
+  generate-tests:
+    executor: python-executor
+    steps:
+      - checkout
+      - install-dependencies
+      - run:
+          name: Generate tests for changed files
+          command: |
+            git fetch origin main
+            CHANGED_FILES=$(git diff --name-only origin/main...HEAD -- 'src/**/*.py')
+            if [ -n "$CHANGED_FILES" ]; then
+              poetry run python cicd/scripts/generate_tests.py \
+                --changed-files $CHANGED_FILES \
+                --output-dir tests/generated
+            else
+              echo "No Python source files changed - skipping test generation"
+            fi
+      - store_artifacts:
+          path: tests/generated
+          destination: generated-tests
+
+  # Job: Generate documentation on merge to main
+  generate-docs:
+    executor: python-executor
+    steps:
+      - checkout
+      - install-dependencies
+      - run:
+          name: Generate documentation
+          command: |
+            CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD -- 'src/**/*.py')
+            if [ -n "$CHANGED_FILES" ]; then
+              poetry run python cicd/scripts/generate_docs.py \
+                --changed-files $CHANGED_FILES \
+                --output-dir docs/generated
+            fi
+      - store_artifacts:
+          path: docs/generated
+          destination: generated-docs
+
+# Workflow definitions
+workflows:
+  version: 2
+
+  # Pull request workflow - runs on every PR
+  pr-review:
+    jobs:
+      - code-review:
+          filters:
+            branches:
+              ignore: main
+      - security-scan:
+          filters:
+            branches:
+              ignore: main
+      - generate-tests:
+          filters:
+            branches:
+              ignore: main
+
+  # Main branch workflow - runs on merge
+  post-merge:
+    jobs:
+      - generate-docs:
+          filters:
+            branches:
+              only: main

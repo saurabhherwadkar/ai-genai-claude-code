@@ -1,0 +1,110 @@
+# GitLab CI/CD pipeline for Claude-powered automation.
+# Triggers on merge requests for code review, security scanning,
+# and documentation generation.
+#
+# Required CI/CD Variables (Settings > CI/CD > Variables):
+#   ANTHROPIC_API_KEY - Your Anthropic API key (masked, protected)
+
+stages:
+  - review
+  - security
+  - generate
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.pip-cache"
+  POETRY_VIRTUALENVS_IN_PROJECT: "true"
+
+# Shared setup for all jobs
+.python-setup:
+  image: python:3.11-slim
+  cache:
+    key: "${CI_COMMIT_REF_SLUG}-pip"
+    paths:
+      - .pip-cache/
+      - .venv/
+  before_script:
+    - pip install poetry --quiet
+    - poetry install --no-interaction
+
+# Code review job - runs on merge requests
+code-review:
+  extends: .python-setup
+  stage: review
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    # Generate the merge request diff
+    - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+    - git diff origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD > mr_diff.txt
+    # Run Claude code review
+    - poetry run python cicd/scripts/code_review.py
+        --diff-file mr_diff.txt
+        --output-format markdown > review_output.md
+    - cat review_output.md
+  artifacts:
+    paths:
+      - review_output.md
+    expire_in: 7 days
+
+# Security scan job - runs on merge requests, blocks pipeline on critical findings
+security-scan:
+  extends: .python-setup
+  stage: security
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+    - git diff origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD > mr_diff.txt
+    - poetry run python cicd/scripts/security_scan.py
+        --diff-file mr_diff.txt
+        --fail-on-high
+        --output-file security_results.json
+  artifacts:
+    paths:
+      - security_results.json
+    expire_in: 30 days
+    when: always
+
+# Documentation generation - runs on merge to main
+generate-docs:
+  extends: .python-setup
+  stage: generate
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      changes:
+        - "src/**/*.py"
+  script:
+    # Get list of changed Python files in the last commit
+    - CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD -- 'src/**/*.py')
+    - |
+      if [ -n "$CHANGED_FILES" ]; then
+        poetry run python cicd/scripts/generate_docs.py \
+          --changed-files $CHANGED_FILES \
+          --output-dir docs/generated
+      fi
+  artifacts:
+    paths:
+      - docs/generated/
+    expire_in: 30 days
+
+# Test generation - runs on merge requests when source files change
+generate-tests:
+  extends: .python-setup
+  stage: generate
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - "src/**/*.py"
+  script:
+    - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
+    - CHANGED_FILES=$(git diff --name-only origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD -- 'src/**/*.py')
+    - |
+      if [ -n "$CHANGED_FILES" ]; then
+        poetry run python cicd/scripts/generate_tests.py \
+          --changed-files $CHANGED_FILES \
+          --output-dir tests/generated
+      fi
+  artifacts:
+    paths:
+      - tests/generated/
+    expire_in: 7 days

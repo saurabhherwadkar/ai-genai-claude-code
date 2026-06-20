@@ -1,0 +1,107 @@
+/**
+ * Jenkins declarative pipeline for Claude-powered CI/CD automation.
+ * Performs code review, security scanning, and PR validation.
+ *
+ * Required Credentials (Manage Jenkins > Credentials):
+ *   anthropic-api-key - Secret text credential containing the Anthropic API key
+ *
+ * Required Plugins:
+ *   - Pipeline
+ *   - Git
+ *   - Credentials Binding
+ */
+
+pipeline {
+    agent {
+        docker {
+            image 'python:3.11-slim'
+            args '-u root'
+        }
+    }
+
+    environment {
+        // Bind the Anthropic API key from Jenkins credentials store
+        ANTHROPIC_API_KEY = credentials('anthropic-api-key')
+    }
+
+    options {
+        timeout(time: 15, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    stages {
+        // Stage: Install Python dependencies
+        stage('Setup') {
+            steps {
+                sh '''
+                    pip install poetry --quiet
+                    poetry install --no-interaction
+                '''
+            }
+        }
+
+        // Stage: Generate the diff for review
+        stage('Generate Diff') {
+            steps {
+                sh '''
+                    git fetch origin main
+                    git diff origin/main...HEAD > pr_diff.txt
+                '''
+            }
+        }
+
+        // Stage: Run Claude-powered code review
+        stage('Code Review') {
+            steps {
+                sh '''
+                    poetry run python cicd/scripts/code_review.py \
+                        --diff-file pr_diff.txt \
+                        --output-format markdown > review_output.md
+                '''
+                // Archive the review output
+                archiveArtifacts artifacts: 'review_output.md', fingerprint: true
+            }
+        }
+
+        // Stage: Run security vulnerability scan
+        stage('Security Scan') {
+            steps {
+                sh '''
+                    poetry run python cicd/scripts/security_scan.py \
+                        --diff-file pr_diff.txt \
+                        --fail-on-high \
+                        --output-file security_results.json
+                '''
+                archiveArtifacts artifacts: 'security_results.json', fingerprint: true
+            }
+        }
+
+        // Stage: Generate tests for changed files
+        stage('Generate Tests') {
+            when {
+                changeset "src/**/*.py"
+            }
+            steps {
+                sh '''
+                    CHANGED_FILES=$(git diff --name-only origin/main...HEAD -- 'src/**/*.py')
+                    if [ -n "$CHANGED_FILES" ]; then
+                        poetry run python cicd/scripts/generate_tests.py \
+                            --changed-files $CHANGED_FILES \
+                            --output-dir tests/generated
+                    fi
+                '''
+                archiveArtifacts artifacts: 'tests/generated/**', allowEmptyArchive: true
+            }
+        }
+    }
+
+    post {
+        always {
+            // Clean up workspace after build
+            cleanWs()
+        }
+        failure {
+            echo 'Pipeline failed - check Claude review and security scan results'
+        }
+    }
+}

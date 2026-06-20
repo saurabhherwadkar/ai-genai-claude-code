@@ -1,0 +1,88 @@
+# AWS CodeBuild buildspec for Claude-powered CI/CD automation.
+# Used with CodePipeline or CodeBuild projects for automated reviews.
+#
+# Required Environment Variables (CodeBuild Project > Environment):
+#   ANTHROPIC_API_KEY - Stored in AWS Secrets Manager or SSM Parameter Store
+#
+# Recommended: Use parameter-store or secrets-manager type for the API key:
+#   env:
+#     secrets-manager:
+#       ANTHROPIC_API_KEY: "arn:aws:secretsmanager:region:account:secret:anthropic-api-key"
+
+version: 0.2
+
+env:
+  variables:
+    CLAUDE_MODEL: "claude-sonnet-4-6"
+    CLAUDE_MAX_TOKENS: "16000"
+    LOG_LEVEL: "INFO"
+
+phases:
+  # Install phase: Set up Python and dependencies
+  install:
+    runtime-versions:
+      python: 3.11
+    commands:
+      - echo "Installing Poetry and project dependencies"
+      - pip install poetry --quiet
+      - poetry install --no-interaction
+
+  # Pre-build phase: Generate the diff for review
+  pre_build:
+    commands:
+      - echo "Generating diff for code review"
+      - git fetch origin main
+      - git diff origin/main...HEAD > pr_diff.txt
+      - echo "Diff generated with $(wc -l < pr_diff.txt) lines"
+
+  # Build phase: Run Claude-powered analysis
+  build:
+    commands:
+      # Run code review
+      - echo "Running Claude code review"
+      - poetry run python cicd/scripts/code_review.py
+          --diff-file pr_diff.txt
+          --output-format markdown > review_output.md
+
+      # Run security scan
+      - echo "Running Claude security scan"
+      - poetry run python cicd/scripts/security_scan.py
+          --diff-file pr_diff.txt
+          --fail-on-high
+          --output-file security_results.json
+
+      # Generate tests for changed files
+      - echo "Generating tests for changed files"
+      - |
+        CHANGED_FILES=$(git diff --name-only origin/main...HEAD -- 'src/**/*.py')
+        if [ -n "$CHANGED_FILES" ]; then
+          poetry run python cicd/scripts/generate_tests.py \
+            --changed-files $CHANGED_FILES \
+            --output-dir tests/generated
+        fi
+
+  # Post-build phase: Package results
+  post_build:
+    commands:
+      - echo "Build complete - packaging results"
+
+# Artifacts to store in S3
+artifacts:
+  files:
+    - review_output.md
+    - security_results.json
+    - tests/generated/**/*
+  discard-paths: no
+
+# Reports for CodeBuild test reporting
+reports:
+  security-report:
+    files:
+      - security_results.json
+    file-format: GENERICJSONREPORT
+
+# Cache Poetry dependencies between builds
+cache:
+  paths:
+    - "/root/.cache/pypoetry/**/*"
+    - ".venv/**/*"
