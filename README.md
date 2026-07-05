@@ -2,7 +2,7 @@
 
 A Python library for invoking Claude programmatically via the Anthropic API and Claude Code CLI.
 
-## Key Learning Objectives
+## Objectives
 
 - Understand how to integrate the Anthropic Python SDK to invoke Claude models programmatically from application code
 - Learn agentic loop patterns where Claude iteratively calls tools and processes results until a task is complete
