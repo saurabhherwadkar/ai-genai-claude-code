@@ -2,6 +2,19 @@
 
 A Python library for invoking Claude programmatically via the Anthropic API and Claude Code CLI.
 
+## Key Learning Objectives
+
+- Understand how to integrate the Anthropic Python SDK to invoke Claude models programmatically from application code
+- Learn agentic loop patterns where Claude iteratively calls tools and processes results until a task is complete
+- Practice prompt engineering techniques for code generation, including system prompts, temperature tuning, and max-token management
+- Explore tool use (function calling) by defining tool schemas, registering handlers, and letting Claude decide when to invoke them
+- Gain hands-on experience with Claude Code CLI subprocess invocation for scripting and automation workflows
+- Implement streaming responses to deliver real-time token-by-token output for improved user experience
+- Apply Pydantic data models and settings management for type-safe configuration in AI-powered applications
+- Design a clean separation between API client, CLI client, and tool registry to support testable and extensible architectures
+- Build containerized deployments with Docker for reproducible AI service environments
+- Write comprehensive unit tests with mocked LLM responses to validate AI integration code without incurring API costs
+
 ---
 
 ## End-to-End Flow
@@ -89,7 +102,7 @@ ai-genai-claude-code/
 
 ### Prerequisites
 
-- Python 3.11+
+- Python 3.12+
 - [Poetry](https://python-poetry.org/docs/#installation) installed
 - An Anthropic API key (from [console.anthropic.com](https://console.anthropic.com/))
 - (Optional) Claude Code CLI installed (`npm install -g @anthropic-ai/claude-code`)
